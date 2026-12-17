@@ -36,7 +36,6 @@ class DecisionTree:
         best_gain = -1.0
         best_feature = None
         best_threshold = None
-
         n_samples = len(y)
         parent_gini = self._gini_impurity(y)
 
@@ -55,7 +54,6 @@ class DecisionTree:
                 left_mask = col_values <= thresh
                 n_left = int(np.sum(left_mask))
                 n_right = n_samples - n_left
-
                 if n_left < self.min_samples_leaf or n_right < self.min_samples_leaf:
                     continue
 
@@ -87,11 +85,9 @@ class DecisionTree:
             return Node(value=majority_class)
 
         self.feature_importances_[best_feat] += best_gain * n_samples
-
         left_mask = X[:, best_feat] <= best_thresh
         left_subtree = self._build_tree(X[left_mask], y[left_mask], depth + 1)
         right_subtree = self._build_tree(X[~left_mask], y[~left_mask], depth + 1)
-
         return Node(
             feature=best_feat,
             threshold=best_thresh,
@@ -104,7 +100,6 @@ class DecisionTree:
         self.max_features = self.max_features or max(1, int(np.sqrt(n_features)))
         self.feature_importances_ = np.zeros(n_features, dtype=float)
         self.root = self._build_tree(X, y, depth=0)
-
         total_importance = np.sum(self.feature_importances_)
         if total_importance > 0:
             self.feature_importances_ /= total_importance
@@ -143,7 +138,6 @@ class RandomForest:
             bootstrap_idx = rng.choice(n_samples, size=n_samples, replace=True)
             X_boot = X[bootstrap_idx]
             y_boot = y[bootstrap_idx]
-
             tree = DecisionTree(
                 max_depth=self.max_depth,
                 min_samples_split=self.min_samples_split,

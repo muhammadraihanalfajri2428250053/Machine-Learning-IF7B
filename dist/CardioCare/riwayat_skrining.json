@@ -1,0 +1,21 @@
+[
+  {
+    "timestamp": "17-12-2026 21:55:42",
+    "waktu": "21:55:42",
+    "nama": "Joni",
+    "skor": 57.333333333333336,
+    "record": {
+      "Age": 19.0,
+      "Sex": "M",
+      "ChestPainType": "ASY",
+      "RestingBP": 50.0,
+      "Cholesterol": 100.0,
+      "FastingBS": 0,
+      "RestingECG": "Normal",
+      "MaxHR": 50.0,
+      "ExerciseAngina": "N",
+      "Oldpeak": 2.4,
+      "ST_Slope": "Up"
+    }
+  }
+]

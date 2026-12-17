@@ -1,11 +1,12 @@
+import json
 import os
-import sys
 import pickle
+import sys
 from datetime import datetime
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
-import pandas as pd
 import numpy as np
+import pandas as pd
 
 try:
     from reportlab.lib.pagesizes import A4
@@ -16,17 +17,98 @@ try:
 except ImportError:
     REPORTLAB_AVAILABLE = False
 
-# Pastikan direktori aplikasi terdaftar agar model terbaca otomatis
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-if BASE_DIR not in sys.path:
-    sys.path.insert(0, BASE_DIR)
 
-import random_forest_model  # noqa: E402
+# ==============================================================================
+# 0. RESOLUSI PATH AMAN UNTUK SKRIP PYTHON & EXECUTABLE PYINSTALLER
+# ==============================================================================
+APP_FOLDER_NAME = "CardioCare"
+
+
+def get_resource_dir():
+    """Folder aset read-only (mis. file .pkl). Aman untuk mode --onedir dan --onefile."""
+    if getattr(sys, "frozen", False):
+        return getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(sys.executable)))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def get_app_dir():
+    """Folder lokasi skrip atau file .exe berada."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def _is_dir_writable(path):
+    probe_file = os.path.join(path, ".write_test.tmp")
+    try:
+        os.makedirs(path, exist_ok=True)
+        with open(probe_file, "w", encoding="utf-8") as f:
+            f.write("ok")
+        os.remove(probe_file)
+        return True
+    except OSError:
+        return False
+
+
+def get_data_dir():
+    """Folder penyimpanan permanen riwayat JSON.
+    Menggunakan folder aplikasi jika dapat ditulis (portabel).
+    Jika terkunci (mis. di Program Files), beralih ke AppData lokal / home user.
+    """
+    app_dir = get_app_dir()
+    if _is_dir_writable(app_dir):
+        return app_dir
+
+    local_appdata = os.environ.get("LOCALAPPDATA")
+    if local_appdata:
+        fallback = os.path.join(local_appdata, APP_FOLDER_NAME)
+    else:
+        fallback = os.path.join(os.path.expanduser("~"), f".{APP_FOLDER_NAME.lower()}")
+    os.makedirs(fallback, exist_ok=True)
+    return fallback
+
+
+def resolve_pkl_path():
+    """Cari file model di folder bundle PyInstaller dulu, lalu di samping .exe/skrip."""
+    candidates = [
+        os.path.join(RESOURCE_DIR, "random_forest_heart.pkl"),
+        os.path.join(APP_DIR, "random_forest_heart.pkl"),
+    ]
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return candidates[0]
+
+
+def tampilkan_error_fatal(judul, pesan):
+    """Tampilkan dialog error Tkinter agar tetap terlihat saat di-build dengan --noconsole."""
+    try:
+        err_root = tk.Tk()
+        err_root.withdraw()
+        messagebox.showerror(judul, pesan)
+        err_root.destroy()
+    except Exception:
+        pass
+    sys.exit(1)
+
+
+RESOURCE_DIR = get_resource_dir()
+APP_DIR = get_app_dir()
+DATA_DIR = get_data_dir()
+HISTORY_FILE = os.path.join(DATA_DIR, "riwayat_skrining.json")
+
+# Pastikan direktori sumber terdaftar agar modul model terbaca otomatis
+for _dir in (RESOURCE_DIR, APP_DIR):
+    if _dir not in sys.path:
+        sys.path.insert(0, _dir)
+
+import random_forest_model  # noqa: E402, F401
+
 
 # ==============================================================================
 # 1. INISIALISASI MESIN ANALISIS KESEHATAN (DI BALIK LAYAR)
 # ==============================================================================
-PKL_PATH = os.path.join(BASE_DIR, "random_forest_heart.pkl")
+PKL_PATH = resolve_pkl_path()
 
 try:
     with open(PKL_PATH, "rb") as f:
@@ -34,12 +116,85 @@ try:
     health_engine = loaded_bundle["model"]
     prep_metadata = loaded_bundle["prep_metadata"]
 except FileNotFoundError:
-    raise FileNotFoundError(
-        f"Berkas sistem tidak ditemukan di: {PKL_PATH}\n"
-        "Pastikan file 'random_forest_heart.pkl' berada satu folder dengan 'app.py'."
+    tampilkan_error_fatal(
+        "Berkas Model Tidak Ditemukan",
+        f"Berkas sistem tidak ditemukan di:\n{PKL_PATH}\n\n"
+        "Pastikan file 'random_forest_heart.pkl' berada satu folder dengan aplikasi "
+        "atau ikut disertakan saat build PyInstaller.",
     )
 except Exception as e:
-    raise RuntimeError(f"Gagal memuat sistem analisis: {e}")
+    tampilkan_error_fatal(
+        "Gagal Memuat Sistem Analisis",
+        f"Terjadi kesalahan saat membaca model:\n{e}",
+    )
+
+
+# ==============================================================================
+# 1B. PENYIMPANAN RIWAYAT PERMANEN (JSON LOKAL, PENULISAN ATOMIK)
+# ==============================================================================
+_REQUIRED_HISTORY_KEYS = {"timestamp", "waktu", "nama", "skor", "record"}
+
+
+def _is_valid_history_entry(entry):
+    return (
+        isinstance(entry, dict)
+        and _REQUIRED_HISTORY_KEYS.issubset(entry.keys())
+        and isinstance(entry["record"], dict)
+        and isinstance(entry["skor"], (int, float))
+    )
+
+
+def muat_riwayat():
+    """Muat riwayat pemeriksaan dari file JSON lokal. Aman jika file belum ada atau rusak."""
+    if not os.path.isfile(HISTORY_FILE):
+        return []
+    try:
+        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, list):
+            return []
+        return [item for item in data if _is_valid_history_entry(item)]
+    except (json.JSONDecodeError, OSError):
+        # Cadangkan file rusak agar data lama tidak tertimpa diam-diam
+        try:
+            backup_path = HISTORY_FILE + ".bak"
+            if not os.path.exists(backup_path):
+                os.replace(HISTORY_FILE, backup_path)
+        except OSError:
+            pass
+        return []
+
+
+def simpan_riwayat(records):
+    """Simpan seluruh riwayat secara atomik ke file JSON lokal."""
+    tmp_path = HISTORY_FILE + ".tmp"
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(records, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, HISTORY_FILE)
+        return True
+    except OSError as e:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        messagebox.showwarning(
+            "Penyimpanan Riwayat",
+            f"Data tampil pada sesi ini, tetapi gagal disimpan permanen ke:\n{HISTORY_FILE}\n\n{e}",
+        )
+        return False
+
+
+def format_waktu_tabel(item):
+    """Tampilkan tanggal ringkas + jam agar riwayat lintas hari mudah dibaca."""
+    ts = item.get("timestamp", "")
+    try:
+        dt = datetime.strptime(ts, "%d-%m-%Y %H:%M:%S")
+        return dt.strftime("%d/%m/%y %H:%M")
+    except (ValueError, TypeError):
+        return item.get("waktu", "-")
 
 
 # ==============================================================================
@@ -137,12 +292,12 @@ UI_TEXT = {
         "advice_wait": "Saran perawatan dan gaya hidup sehat akan ditampilkan setelah pemeriksaan.",
         # Halaman Riwayat & Panduan
         "p2_title": "Riwayat Pemeriksaan & Panduan Kesehatan",
-        "p2_sub": "Catatan hasil pemeriksaan pada sesi ini beserta acuan nilai normal indikator jantung.",
+        "p2_sub": "Catatan hasil pemeriksaan yang tersimpan secara lokal beserta acuan nilai normal indikator jantung.",
         "hist_title": "Daftar Orang Terperiksa",
         "hist_hint": "Pilih baris lalu klik 'Unduh PDF Terpilih' untuk menyimpan ulang laporan 1 lembar.",
         "btn_pdf_hist": "Unduh PDF Terpilih",
         "btn_clear_hist": "Hapus Riwayat",
-        "col_time": "Waktu",
+        "col_time": "Tanggal / Waktu",
         "col_name": "Nama Orang",
         "col_age_sex": "Usia / Gender",
         "col_bp": "Tekanan Darah",
@@ -166,7 +321,7 @@ UI_TEXT = {
         "val_hr": "Detak jantung maksimal harus berada di rentang 50 hingga 230 bpm.",
         "val_format": "Pastikan kolom angka diisi dengan format angka yang benar (gunakan titik untuk desimal).",
         "confirm_clear_title": "Hapus Semua Riwayat",
-        "confirm_clear_body": "Seluruh data riwayat pemeriksaan pada sesi ini akan dihapus. Lanjutkan?",
+        "confirm_clear_body": "Seluruh data riwayat pemeriksaan yang tersimpan akan dihapus permanen. Lanjutkan?",
         "hist_select_title": "Pilih Data Riwayat",
         "hist_select_body": "Silakan klik salah satu baris pada tabel riwayat terlebih dahulu.",
         "pdf_no_data_title": "Belum Ada Hasil",
@@ -220,12 +375,12 @@ UI_TEXT = {
         "advice_wait": "Health care and lifestyle recommendations will appear after screening.",
         # History & Guide Page
         "p2_title": "Examination History & Health Guide",
-        "p2_sub": "Session screening records along with normal cardiovascular reference values.",
+        "p2_sub": "Locally saved screening records along with normal cardiovascular reference values.",
         "hist_title": "Examined Individuals List",
         "hist_hint": "Select a row and click 'Download Selected PDF' to re-export the 1-page report.",
         "btn_pdf_hist": "Download Selected PDF",
         "btn_clear_hist": "Clear History",
-        "col_time": "Time",
+        "col_time": "Date / Time",
         "col_name": "Person Name",
         "col_age_sex": "Age / Sex",
         "col_bp": "Blood Pressure",
@@ -249,7 +404,7 @@ UI_TEXT = {
         "val_hr": "Maximum heart rate must be between 50 and 230 bpm.",
         "val_format": "Please ensure numeric fields contain valid numbers (use a dot for decimals).",
         "confirm_clear_title": "Clear All History",
-        "confirm_clear_body": "All screening records in this session will be deleted. Continue?",
+        "confirm_clear_body": "All saved screening records will be permanently deleted. Continue?",
         "hist_select_title": "Select History Record",
         "hist_select_body": "Please select a row in the history table first.",
         "pdf_no_data_title": "No Result Yet",
@@ -269,13 +424,10 @@ def get_label_by_code(lang, category, code_value):
 
 def siapkan_data_medis(record_dict):
     df_raw = pd.DataFrame([record_dict])[prep_metadata["raw_feature_names"]].copy()
-
     for col in prep_metadata["num_cols"]:
         df_raw[col] = pd.to_numeric(df_raw[col], errors="coerce").fillna(prep_metadata["default_values"][col])
-
     for col in prep_metadata["cat_cols"]:
         df_raw[col] = df_raw[col].fillna(prep_metadata["default_values"][col]).astype(str)
-
     df_encoded = pd.get_dummies(df_raw, columns=prep_metadata["cat_cols"], dtype=float)
     df_aligned = df_encoded.reindex(columns=prep_metadata["encoded_columns"], fill_value=0.0)
     return df_aligned.values.astype(float)
@@ -387,7 +539,6 @@ def evaluasi_biometrik_individu(rec, lang):
 def daftar_faktor_perhatian(rec, lang):
     slope_lbl = get_label_by_code(lang, "slope", rec["ST_Slope"])
     catatan = []
-
     if lang == "id":
         if rec["ST_Slope"] in ("Flat", "Down"):
             catatan.append(f"• Pola segmen ST pada EKG saat latihan terdeteksi {slope_lbl.lower()}.")
@@ -426,7 +577,6 @@ def daftar_faktor_perhatian(rec, lang):
             catatan.append("• Fasting blood sugar level is above 120 mg/dL.")
         if not catatan:
             catatan.append("• All primary clinical indicators are within normal and well-controlled ranges.")
-
     return "\n".join(catatan[:4])
 
 
@@ -456,7 +606,6 @@ def buat_pdf_satu_halaman(file_path, payload, lang):
     header_h = 74
     c.setFillColor(colors.HexColor("#0F172A"))
     c.rect(0, page_h - header_h, page_w, header_h, fill=1, stroke=0)
-
     c.setFillColor(colors.white)
     c.setFont("Helvetica-Bold", 14.5)
     title_pdf = (
@@ -465,7 +614,6 @@ def buat_pdf_satu_halaman(file_path, payload, lang):
         else "CardioCare  |  Heart Health Screening Summary Report"
     )
     c.drawString(margin, page_h - 32, title_pdf)
-
     c.setFillColor(colors.HexColor("#94A3B8"))
     c.setFont("Helvetica", 9)
     sub_pdf = (
@@ -486,7 +634,6 @@ def buat_pdf_satu_halaman(file_path, payload, lang):
     c.setStrokeColor(colors.HexColor("#CBD5E1"))
     c.setLineWidth(0.8)
     c.roundRect(margin, top_cards_y, left_w, card_h, 6, fill=1, stroke=1)
-
     c.setFillColor(colors.HexColor("#64748B"))
     c.setFont("Helvetica-Bold", 8)
     c.drawString(
@@ -494,11 +641,9 @@ def buat_pdf_satu_halaman(file_path, payload, lang):
         top_cards_y + card_h - 16,
         "IDENTITAS ORANG YANG DIPERIKSA" if lang == "id" else "EXAMINED INDIVIDUAL DETAILS",
     )
-
     c.setFillColor(colors.HexColor("#0F172A"))
     c.setFont("Helvetica-Bold", 11)
     c.drawString(margin + 12, top_cards_y + card_h - 34, payload["nama"][:30])
-
     c.setFont("Helvetica", 9)
     c.setFillColor(colors.HexColor("#334155"))
     if lang == "id":
@@ -515,7 +660,6 @@ def buat_pdf_satu_halaman(file_path, payload, lang):
     c.setStrokeColor(colors.HexColor(info["color"]))
     c.setLineWidth(1.2)
     c.roundRect(rx, top_cards_y, right_w, card_h, 6, fill=1, stroke=1)
-
     c.setFillColor(colors.HexColor("#475569"))
     c.setFont("Helvetica-Bold", 8)
     c.drawString(
@@ -523,14 +667,11 @@ def buat_pdf_satu_halaman(file_path, payload, lang):
         top_cards_y + card_h - 16,
         "ESTIMASI INDEKS RISIKO JANTUNG" if lang == "id" else "ESTIMATED HEART RISK INDEX",
     )
-
     c.setFillColor(colors.HexColor(info["color"]))
     c.setFont("Helvetica-Bold", 21)
     c.drawString(rx + 12, top_cards_y + card_h - 42, f"{skor:.1f}%")
-
     c.setFont("Helvetica-Bold", 10)
     c.drawString(rx + 88, top_cards_y + card_h - 39, f"•  {info['label']}")
-
     c.setFillColor(colors.HexColor("#1E293B"))
     c.setFont("Helvetica", 8.5)
     ringkasan_lines = simpleSplit(info["ringkasan"], "Helvetica", 8.5, right_w - 24)
@@ -548,12 +689,10 @@ def buat_pdf_satu_halaman(file_path, payload, lang):
         if lang == "id"
         else "1. EXAMINATION SUMMARY & INDICATOR STATUS",
     )
-
     table_top = sec1_y - 10
     row_h = 20
     col_w1 = content_w * 0.42
     col_w2 = content_w * 0.36
-
     c.setFillColor(colors.HexColor("#1E293B"))
     c.rect(margin, table_top - row_h, content_w, row_h, fill=1, stroke=0)
     c.setFillColor(colors.white)
@@ -597,15 +736,12 @@ def buat_pdf_satu_halaman(file_path, payload, lang):
         c.setStrokeColor(colors.HexColor("#E2E8F0"))
         c.setLineWidth(0.5)
         c.rect(margin, curr_y, content_w, row_h, fill=1, stroke=1)
-
         c.setFillColor(colors.HexColor("#334155"))
         c.setFont("Helvetica", 8.5)
         c.drawString(margin + 10, curr_y + 6, param)
-
         c.setFillColor(colors.HexColor("#0F172A"))
         c.setFont("Helvetica-Bold", 8.5)
         c.drawString(margin + col_w1 + 10, curr_y + 6, hasil)
-
         if status_txt in ("Hipertensi", "Tinggi", "Tinggi (>120)", "Hypertension", "High", "High (>120)"):
             st_col = "#DC2626"
         elif status_txt in ("Normal Tinggi", "Batas Tinggi", "Cenderung Rendah", "Elevated", "Borderline High", "Relatively Low"):
@@ -614,7 +750,6 @@ def buat_pdf_satu_halaman(file_path, payload, lang):
             st_col = "#059669"
         else:
             st_col = "#475569"
-
         c.setFillColor(colors.HexColor(st_col))
         c.setFont("Helvetica-Bold", 8.5)
         c.drawString(margin + col_w1 + col_w2 + 10, curr_y + 6, status_txt)
@@ -630,14 +765,12 @@ def buat_pdf_satu_halaman(file_path, payload, lang):
         if lang == "id"
         else "2. KEY HEALTH INDICATOR NOTES",
     )
-
     note_box_h = 78
     note_box_y = sec2_y - 8 - note_box_h
     c.setFillColor(colors.HexColor("#F8FAFC"))
     c.setStrokeColor(colors.HexColor("#CBD5E1"))
     c.setLineWidth(0.8)
     c.roundRect(margin, note_box_y, content_w, note_box_h, 6, fill=1, stroke=1)
-
     c.setFillColor(colors.HexColor("#1E293B"))
     c.setFont("Helvetica", 8.5)
     raw_notes = catatan.split("\n")
@@ -660,14 +793,12 @@ def buat_pdf_satu_halaman(file_path, payload, lang):
         if lang == "id"
         else "3. RECOMMENDED NEXT STEPS & HEALTH GUIDELINES",
     )
-
     adv_box_h = 92
     adv_box_y = sec3_y - 8 - adv_box_h
     c.setFillColor(colors.HexColor(info["bg_soft"]))
     c.setStrokeColor(colors.HexColor(info["color"]))
     c.setLineWidth(0.8)
     c.roundRect(margin, adv_box_y, content_w, adv_box_h, 6, fill=1, stroke=1)
-
     c.setFillColor(colors.HexColor("#0F172A"))
     c.setFont("Helvetica-Bold", 8.5)
     c.drawString(
@@ -675,7 +806,6 @@ def buat_pdf_satu_halaman(file_path, payload, lang):
         adv_box_y + adv_box_h - 16,
         "Rekomendasi Perawatan:" if lang == "id" else "Care Recommendation:",
     )
-
     c.setFont("Helvetica", 8.5)
     c.setFillColor(colors.HexColor("#1E293B"))
     saran_lines = simpleSplit(info["saran"], "Helvetica", 8.5, content_w - 24)
@@ -683,7 +813,6 @@ def buat_pdf_satu_halaman(file_path, payload, lang):
     for sl in saran_lines[:3]:
         c.drawString(margin + 12, sy, sl)
         sy -= 13
-
     c.setFillColor(colors.HexColor("#475569"))
     c.setFont("Helvetica-Bold", 8)
     ref_line = (
@@ -698,7 +827,6 @@ def buat_pdf_satu_halaman(file_path, payload, lang):
     c.setStrokeColor(colors.HexColor("#CBD5E1"))
     c.setLineWidth(0.6)
     c.line(margin, footer_line_y, page_w - margin, footer_line_y)
-
     c.setFillColor(colors.HexColor("#64748B"))
     c.setFont("Helvetica", 7.5)
     disc_text = (
@@ -713,14 +841,12 @@ def buat_pdf_satu_halaman(file_path, payload, lang):
     for dl in disc_lines:
         c.drawString(margin, dy, dl)
         dy -= 11
-
     c.setFont("Helvetica-Bold", 7.5)
     c.drawRightString(
         page_w - margin,
         26,
         "Halaman 1 dari 1  •  CardioCare" if lang == "id" else "Page 1 of 1  •  CardioCare",
     )
-
     c.showPage()
     c.save()
 
@@ -741,7 +867,6 @@ root = tk.Tk()
 root.geometry("1260x780")
 root.minsize(1160, 730)
 root.configure(bg=BG_MAIN)
-
 root.update_idletasks()
 pos_x = (root.winfo_screenwidth() // 2) - (1260 // 2)
 pos_y = max(10, (root.winfo_screenheight() // 2) - (780 // 2))
@@ -754,10 +879,10 @@ style.configure("TEntry", fieldbackground="#FFFFFF", padding=6, font=("Segoe UI"
 style.configure("Treeview", font=("Segoe UI", 9), rowheight=28, background="#FFFFFF", fieldbackground="#FFFFFF")
 style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"), background="#F1F5F9", foreground=TEXT_DARK)
 
-# State global aplikasi
+# State global aplikasi (riwayat otomatis dimuat dari JSON lokal)
 current_lang = "id"
 last_report_payload = None
-history_records = []
+history_records = muat_riwayat()
 
 
 # ==============================================================================
@@ -773,7 +898,6 @@ sidebar.pack_propagate(False)
 
 brand_box = tk.Frame(sidebar, bg=BG_SIDEBAR, padx=20, pady=22)
 brand_box.pack(fill="x")
-
 tk.Label(
     brand_box,
     text="♥  CardioCare",
@@ -781,7 +905,6 @@ tk.Label(
     bg=BG_SIDEBAR,
     fg="#FFFFFF",
 ).pack(anchor="w")
-
 lbl_brand_sub = tk.Label(
     brand_box,
     text="",
@@ -790,7 +913,6 @@ lbl_brand_sub = tk.Label(
     fg="#94A3B8",
 )
 lbl_brand_sub.pack(anchor="w", pady=(2, 0))
-
 tk.Frame(sidebar, bg="#1E293B", height=1).pack(fill="x", padx=16, pady=(0, 14))
 
 nav_buttons = {}
@@ -802,7 +924,6 @@ def ganti_halaman(nama_halaman):
             btn.config(bg="#2563EB", fg="#FFFFFF")
         else:
             btn.config(bg=BG_SIDEBAR, fg="#CBD5E1")
-
     for page_key, frame in pages.items():
         if page_key == nama_halaman:
             frame.tkraise()
@@ -834,10 +955,8 @@ buat_menu_sidebar("riwayat")
 # Pengalih Bahasa (ID / EN) di Sidebar
 lang_section = tk.Frame(sidebar, bg=BG_SIDEBAR, padx=16, pady=16)
 lang_section.pack(fill="x", pady=(14, 0))
-
 lbl_lang_title = tk.Label(lang_section, text="", font=("Segoe UI", 7, "bold"), bg=BG_SIDEBAR, fg="#64748B")
 lbl_lang_title.pack(anchor="w", pady=(0, 6))
-
 lang_pill_box = tk.Frame(lang_section, bg="#1E293B", padx=3, pady=3)
 lang_pill_box.pack(fill="x")
 lang_pill_box.columnconfigure(0, weight=1)
@@ -853,7 +972,6 @@ btn_lang_id = tk.Button(
     command=lambda: ubah_bahasa("id"),
 )
 btn_lang_id.grid(row=0, column=0, sticky="ew", padx=(0, 2))
-
 btn_lang_en = tk.Button(
     lang_pill_box,
     text="🇬🇧  English",
@@ -868,10 +986,8 @@ btn_lang_en.grid(row=0, column=1, sticky="ew", padx=(2, 0))
 # Disclaimer Medis di Bagian Bawah Sidebar
 disc_box = tk.Frame(sidebar, bg="#1E293B", padx=14, pady=12)
 disc_box.pack(side="bottom", fill="x", padx=14, pady=16)
-
 lbl_disc_title = tk.Label(disc_box, text="", font=("Segoe UI", 8, "bold"), bg="#1E293B", fg="#F8FAFC")
 lbl_disc_title.pack(anchor="w")
-
 lbl_disc_body = tk.Label(
     disc_box,
     text="",
@@ -882,7 +998,6 @@ lbl_disc_body = tk.Label(
     justify="left",
 )
 lbl_disc_body.pack(anchor="w", pady=(4, 0))
-
 
 # --- WORKSPACE UTAMA ---
 workspace = tk.Frame(app_shell, bg=BG_MAIN)
@@ -901,10 +1016,8 @@ for p_name in ("skrining", "riwayat"):
 # HALAMAN 1: SKRINING KESEHATAN JANTUNG
 # ==============================================================================
 page_skrining = pages["skrining"]
-
 top1 = tk.Frame(page_skrining, bg=BG_MAIN)
 top1.pack(fill="x", pady=(0, 14))
-
 title_box1 = tk.Frame(top1, bg=BG_MAIN)
 title_box1.pack(side="left")
 lbl_p1_title = tk.Label(title_box1, text="", font=("Segoe UI", 16, "bold"), bg=BG_MAIN, fg=TEXT_DARK)
@@ -962,13 +1075,11 @@ def pasang_input(grid, row, col, widget):
 
 lbl_sec1 = buat_judul_grup(form_card)
 fg1 = buat_grid_form(form_card)
-
 entry_nama = ttk.Entry(fg1)
 entry_age = ttk.Entry(fg1)
 combo_sex = ttk.Combobox(fg1, state="readonly")
 combo_cp = ttk.Combobox(fg1, state="readonly")
 combo_exang = ttk.Combobox(fg1, state="readonly")
-
 lbl_f_name = pasang_input(fg1, 0, 0, entry_nama)
 lbl_f_age = pasang_input(fg1, 0, 1, entry_age)
 lbl_f_sex = pasang_input(fg1, 1, 0, combo_sex)
@@ -977,23 +1088,19 @@ lbl_f_exang = pasang_input(fg1, 2, 0, combo_exang)
 
 lbl_sec2 = buat_judul_grup(form_card)
 fg2 = buat_grid_form(form_card)
-
 entry_rbp = ttk.Entry(fg2)
 entry_chol = ttk.Entry(fg2)
 combo_fbs = ttk.Combobox(fg2, state="readonly")
-
 lbl_f_rbp = pasang_input(fg2, 0, 0, entry_rbp)
 lbl_f_chol = pasang_input(fg2, 0, 1, entry_chol)
 lbl_f_fbs = pasang_input(fg2, 1, 0, combo_fbs)
 
 lbl_sec3 = buat_judul_grup(form_card)
 fg3 = buat_grid_form(form_card)
-
 combo_ecg = ttk.Combobox(fg3, state="readonly")
 entry_maxhr = ttk.Entry(fg3)
 entry_oldpeak = ttk.Entry(fg3)
 combo_slope = ttk.Combobox(fg3, state="readonly")
-
 lbl_f_ecg = pasang_input(fg3, 0, 0, combo_ecg)
 lbl_f_maxhr = pasang_input(fg3, 0, 1, entry_maxhr)
 lbl_f_oldpeak = pasang_input(fg3, 1, 0, entry_oldpeak)
@@ -1002,7 +1109,6 @@ lbl_f_slope = pasang_input(fg3, 1, 1, combo_slope)
 # Tombol Utama di Bawah Form
 btn_row = tk.Frame(form_card, bg=BG_CARD)
 btn_row.pack(fill="x", pady=(18, 0))
-
 btn_cek = tk.Button(
     btn_row,
     text="",
@@ -1016,7 +1122,6 @@ btn_cek = tk.Button(
     pady=10,
 )
 btn_cek.pack(side="left", fill="x", expand=True, padx=(0, 8))
-
 btn_unduh = tk.Button(
     btn_row,
     text="",
@@ -1030,20 +1135,16 @@ btn_unduh = tk.Button(
 )
 btn_unduh.pack(side="right")
 
-
 # --- KOLOM KANAN: RINGKASAN SKOR & BIOMETRIK ---
 result_col = tk.Frame(content1, bg=BG_MAIN)
 result_col.grid(row=0, column=1, sticky="nsew", padx=(12, 0))
 
 score_card = tk.Frame(result_col, bg=BG_CARD, highlightbackground=BORDER_SOFT, highlightthickness=1, padx=20, pady=16)
 score_card.pack(fill="x", pady=(0, 12))
-
 lbl_gauge_title = tk.Label(score_card, text="", font=("Segoe UI", 11, "bold"), bg=BG_CARD, fg=TEXT_DARK)
 lbl_gauge_title.pack(anchor="w")
-
 canvas_gauge = tk.Canvas(score_card, width=320, height=155, bg=BG_CARD, highlightthickness=0)
 canvas_gauge.pack(pady=(6, 4))
-
 badge_risiko = tk.Label(
     score_card,
     text="",
@@ -1054,7 +1155,6 @@ badge_risiko = tk.Label(
     pady=5,
 )
 badge_risiko.pack(pady=(0, 6))
-
 lbl_ringkasan_skor = tk.Label(
     score_card,
     text="",
@@ -1075,7 +1175,6 @@ def gambar_gauge_modern(persen, warna="#94A3B8"):
     if persen > 0:
         sweep = -(persen / 100.0) * 180.0
         canvas_gauge.create_arc(x0, y0, x1, y1, start=180, extent=sweep, style="arc", width=22, outline=warna)
-
     canvas_gauge.create_text(160, 100, text=f"{persen:.1f}%", font=("Segoe UI", 24, "bold"), fill=TEXT_DARK)
     canvas_gauge.create_text(160, 128, text=t["gauge_sub"], font=("Segoe UI", 8), fill=TEXT_SUB)
     canvas_gauge.create_text(42, 144, text=t["gauge_low"], font=("Segoe UI", 8, "bold"), fill="#059669")
@@ -1087,7 +1186,6 @@ vital_grid = tk.Frame(result_col, bg=BG_MAIN)
 vital_grid.pack(fill="x", pady=(0, 12))
 vital_grid.columnconfigure(0, weight=1)
 vital_grid.columnconfigure(1, weight=1)
-
 vital_widgets = {}
 
 
@@ -1096,18 +1194,14 @@ def buat_kartu_vital(row, col, key):
     py = (0, 6) if row == 0 else (6, 0)
     card = tk.Frame(vital_grid, bg=BG_CARD, highlightbackground=BORDER_SOFT, highlightthickness=1, padx=14, pady=10)
     card.grid(row=row, column=col, sticky="ew", padx=px, pady=py)
-
     lbl_title = tk.Label(card, text="", font=("Segoe UI", 8, "bold"), bg=BG_CARD, fg=TEXT_SUB)
     lbl_title.pack(anchor="w")
     row_val = tk.Frame(card, bg=BG_CARD)
     row_val.pack(fill="x", pady=(4, 0))
-
     lbl_val = tk.Label(row_val, text="-", font=("Segoe UI", 11, "bold"), bg=BG_CARD, fg=TEXT_DARK)
     lbl_val.pack(side="left")
-
     lbl_pill = tk.Label(row_val, text="", font=("Segoe UI", 7, "bold"), bg="#F1F5F9", fg=TEXT_SUB, padx=8, pady=2)
     lbl_pill.pack(side="right")
-
     vital_widgets[key] = (lbl_title, lbl_val, lbl_pill)
 
 
@@ -1118,10 +1212,8 @@ buat_kartu_vital(1, 1, "hr")
 
 advice_card = tk.Frame(result_col, bg=BG_CARD, highlightbackground=BORDER_SOFT, highlightthickness=1, padx=18, pady=14)
 advice_card.pack(fill="both", expand=True)
-
 lbl_note_title = tk.Label(advice_card, text="", font=("Segoe UI", 10, "bold"), bg=BG_CARD, fg=TEXT_DARK)
 lbl_note_title.pack(anchor="w")
-
 lbl_catatan = tk.Label(
     advice_card,
     text="",
@@ -1133,10 +1225,8 @@ lbl_catatan = tk.Label(
     wraplength=420,
 )
 lbl_catatan.pack(fill="x", pady=(4, 10))
-
 rekom_box = tk.Frame(advice_card, bg="#F8FAFC", padx=12, pady=10, highlightbackground=BORDER_SOFT, highlightthickness=1)
 rekom_box.pack(fill="x")
-
 lbl_advice_title = tk.Label(rekom_box, text="", font=("Segoe UI", 8, "bold"), bg="#F8FAFC", fg=TEXT_DARK)
 lbl_advice_title.pack(anchor="w")
 lbl_rekom = tk.Label(
@@ -1156,7 +1246,6 @@ lbl_rekom.pack(fill="x", pady=(2, 0))
 # HALAMAN 2: RIWAYAT PEMERIKSAAN & PANDUAN STANDAR KESEHATAN
 # ==============================================================================
 page_riwayat = pages["riwayat"]
-
 lbl_p2_title = tk.Label(page_riwayat, text="", font=("Segoe UI", 16, "bold"), bg=BG_MAIN, fg=TEXT_DARK)
 lbl_p2_title.pack(anchor="w")
 lbl_p2_sub = tk.Label(page_riwayat, text="", font=("Segoe UI", 9), bg=BG_MAIN, fg=TEXT_SUB)
@@ -1168,10 +1257,8 @@ hist_card.pack(fill="both", expand=True, pady=(0, 14))
 # Header Kartu Riwayat
 hist_top_bar = tk.Frame(hist_card, bg=BG_CARD)
 hist_top_bar.pack(fill="x", pady=(0, 10))
-
 hist_title_col = tk.Frame(hist_top_bar, bg=BG_CARD)
 hist_title_col.pack(side="left")
-
 lbl_hist_title = tk.Label(hist_title_col, text="", font=("Segoe UI", 11, "bold"), bg=BG_CARD, fg=TEXT_DARK)
 lbl_hist_title.pack(anchor="w")
 lbl_hist_hint = tk.Label(hist_title_col, text="", font=("Segoe UI", 8), bg=BG_CARD, fg=TEXT_SUB)
@@ -1179,7 +1266,6 @@ lbl_hist_hint.pack(anchor="w")
 
 hist_actions_box = tk.Frame(hist_top_bar, bg=BG_CARD)
 hist_actions_box.pack(side="right")
-
 btn_pdf_hist = tk.Button(
     hist_actions_box,
     text="",
@@ -1192,7 +1278,6 @@ btn_pdf_hist = tk.Button(
     pady=6,
 )
 btn_pdf_hist.pack(side="left", padx=4)
-
 btn_clear_hist = tk.Button(
     hist_actions_box,
     text="",
@@ -1209,12 +1294,11 @@ btn_clear_hist.pack(side="left", padx=4)
 # Tabel Riwayat dengan Scrollbar
 table_wrap = tk.Frame(hist_card, bg=BG_CARD)
 table_wrap.pack(fill="both", expand=True)
-
 cols_h = ("waktu", "nama", "usia_jk", "td", "kol", "skor", "status")
 tree_riwayat = ttk.Treeview(table_wrap, columns=cols_h, show="headings", height=8)
 col_widths = {
-    "waktu": 90,
-    "nama": 210,
+    "waktu": 120,
+    "nama": 180,
     "usia_jk": 135,
     "td": 120,
     "kol": 120,
@@ -1223,7 +1307,6 @@ col_widths = {
 }
 for col_id, lebar in col_widths.items():
     tree_riwayat.column(col_id, width=lebar, anchor="center" if col_id != "nama" else "w")
-
 scroll_y = ttk.Scrollbar(table_wrap, orient="vertical", command=tree_riwayat.yview)
 tree_riwayat.configure(yscrollcommand=scroll_y.set)
 tree_riwayat.pack(side="left", fill="both", expand=True)
@@ -1232,15 +1315,12 @@ scroll_y.pack(side="right", fill="y")
 # Panduan Acuan Nilai Medis
 guide_card = tk.Frame(page_riwayat, bg=BG_CARD, highlightbackground=BORDER_SOFT, highlightthickness=1, padx=18, pady=14)
 guide_card.pack(fill="x")
-
 lbl_guide_title = tk.Label(guide_card, text="", font=("Segoe UI", 10, "bold"), bg=BG_CARD, fg=TEXT_DARK)
 lbl_guide_title.pack(anchor="w", pady=(0, 8))
-
 g_cols = tk.Frame(guide_card, bg=BG_CARD)
 g_cols.pack(fill="x")
 for i in range(3):
     g_cols.columnconfigure(i, weight=1)
-
 guide_cards_widgets = []
 for col_idx in range(3):
     box = tk.Frame(g_cols, bg="#F8FAFC", padx=12, pady=10, highlightbackground=BORDER_SOFT, highlightthickness=1)
@@ -1258,10 +1338,8 @@ for col_idx in range(3):
 def refresh_history_table():
     for item in tree_riwayat.get_children():
         tree_riwayat.delete(item)
-
     yr_unit = "th" if current_lang == "id" else "yr"
     no_data = "Tidak Ada Data" if current_lang == "id" else "No Data"
-
     # Tampilkan urutan terbaru di paling atas dengan iid = indeks list asli
     for idx in range(len(history_records) - 1, -1, -1):
         item = history_records[idx]
@@ -1274,7 +1352,7 @@ def refresh_history_table():
             tk.END,
             iid=str(idx),
             values=(
-                item["waktu"],
+                format_waktu_tabel(item),
                 item["nama"],
                 f"{int(rec['Age'])} {yr_unit} / {sex_lbl}",
                 f"{int(rec['RestingBP'])} mmHg",
@@ -1291,6 +1369,7 @@ def hapus_semua_riwayat():
         return
     if messagebox.askyesno(t["confirm_clear_title"], t["confirm_clear_body"]):
         history_records.clear()
+        simpan_riwayat(history_records)
         refresh_history_table()
 
 
@@ -1302,11 +1381,9 @@ def simpan_pdf_dari_payload(payload):
             "Install library reportlab terlebih dahulu:\n\npip install reportlab",
         )
         return
-
     nama_bersih = "".join(ch if ch.isalnum() or ch in (" ", "_", "-") else "" for ch in payload["nama"]).strip()
     prefix = "Hasil_Skrining" if current_lang == "id" else "Heart_Screening_Report"
     nama_file_default = f"{prefix}_{nama_bersih.replace(' ', '_') or 'Report'}_{datetime.now().strftime('%Y%m%d_%H%M')}.pdf"
-
     path = filedialog.asksaveasfilename(
         defaultextension=".pdf",
         filetypes=[("PDF Document", "*.pdf")],
@@ -1327,7 +1404,6 @@ def unduh_pdf_riwayat_terpilih(_event=None):
     if not selected:
         messagebox.showinfo(t["hist_select_title"], t["hist_select_body"])
         return
-
     idx = int(selected[0])
     if 0 <= idx < len(history_records):
         simpan_pdf_dari_payload(history_records[idx])
@@ -1344,29 +1420,25 @@ def render_hasil_aktif():
         gambar_gauge_modern(0.0, "#94A3B8")
         badge_risiko.config(text=t["badge_ready"], bg="#F1F5F9", fg=TEXT_SUB)
         lbl_ringkasan_skor.config(text=t["summary_wait"], fg=TEXT_SUB)
-        for k, (lbl_t, lbl_v, lbl_p) in vital_widgets.items():
+        for _k, (_lbl_t, lbl_v, lbl_p) in vital_widgets.items():
             lbl_v.config(text="-")
             lbl_p.config(text=t["v_wait"], fg=TEXT_SUB, bg="#F1F5F9")
         lbl_catatan.config(text=t["note_wait"], fg=TEXT_SUB)
         rekom_box.config(bg="#F8FAFC")
         lbl_rekom.config(text=t["advice_wait"], bg="#F8FAFC", fg=TEXT_SUB)
         return
-
     rec = last_report_payload["record"]
     skor = last_report_payload["skor"]
     info = evaluasi_kategori_risiko(skor, current_lang)
     vitals = evaluasi_biometrik_individu(rec, current_lang)
     catatan = daftar_faktor_perhatian(rec, current_lang)
-
     gambar_gauge_modern(skor, info["color"])
     badge_risiko.config(text=f"{info['label']}  •  {skor:.1f}%", bg=info["bg_soft"], fg=info["color"])
     lbl_ringkasan_skor.config(text=info["ringkasan"], fg=TEXT_DARK)
-
     for k, (nilai_str, status_str, fg_p, bg_p) in vitals.items():
         _, lbl_v, lbl_p = vital_widgets[k]
         lbl_v.config(text=nilai_str)
         lbl_p.config(text=status_str, fg=fg_p, bg=bg_p)
-
     lbl_catatan.config(text=catatan, fg=TEXT_DARK)
     rekom_box.config(bg=info["bg_soft"])
     lbl_rekom.config(text=info["saran"], bg=info["bg_soft"], fg=TEXT_DARK)
@@ -1376,17 +1448,14 @@ def jalankan_pemeriksaan():
     global last_report_payload
     t = UI_TEXT[current_lang]
     m = MAPS[current_lang]
-
     raw_age = entry_age.get().strip()
     raw_rbp = entry_rbp.get().strip()
     raw_chol = entry_chol.get().strip()
     raw_maxhr = entry_maxhr.get().strip()
     raw_oldpeak = entry_oldpeak.get().strip()
-
     if not all([raw_age, raw_rbp, raw_chol, raw_maxhr, raw_oldpeak]):
         messagebox.showwarning(t["val_title"], t["val_empty"])
         return
-
     try:
         nama = entry_nama.get().strip() or t["default_person"]
         age = float(raw_age)
@@ -1394,7 +1463,6 @@ def jalankan_pemeriksaan():
         chol = float(raw_chol)
         maxhr = float(raw_maxhr)
         oldpeak = float(raw_oldpeak)
-
         if not (1 <= age <= 120):
             messagebox.showwarning(t["val_title"], t["val_age"])
             return
@@ -1407,7 +1475,6 @@ def jalankan_pemeriksaan():
         if not (50 <= maxhr <= 230):
             messagebox.showwarning(t["val_title"], t["val_hr"])
             return
-
         record = {
             "Age": age,
             "Sex": m["sex"][combo_sex.get()],
@@ -1421,10 +1488,8 @@ def jalankan_pemeriksaan():
             "Oldpeak": oldpeak,
             "ST_Slope": m["slope"][combo_slope.get()],
         }
-
         skor = hitung_skor_risiko(record)
         now = datetime.now()
-
         payload = {
             "timestamp": now.strftime("%d-%m-%Y %H:%M:%S"),
             "waktu": now.strftime("%H:%M:%S"),
@@ -1432,13 +1497,11 @@ def jalankan_pemeriksaan():
             "skor": skor,
             "record": record,
         }
-
         last_report_payload = payload
         history_records.append(payload)
-
+        simpan_riwayat(history_records)
         render_hasil_aktif()
         refresh_history_table()
-
     except ValueError:
         messagebox.showerror(t["val_title"], t["val_format"])
 
@@ -1452,14 +1515,12 @@ def bersihkan_formulir():
     entry_chol.delete(0, tk.END)
     entry_maxhr.delete(0, tk.END)
     entry_oldpeak.delete(0, tk.END)
-
     combo_sex.set(next(iter(m["sex"].keys())))
     combo_cp.set(next(iter(m["cp"].keys())))
     combo_fbs.set(next(iter(m["fbs"].keys())))
     combo_ecg.set(next(iter(m["ecg"].keys())))
     combo_exang.set(next(iter(m["exang"].keys())))
     combo_slope.set(next(iter(m["slope"].keys())))
-
     last_report_payload = None
     render_hasil_aktif()
 
@@ -1475,7 +1536,6 @@ def unduh_hasil_pdf():
 def ubah_bahasa(target_lang):
     global current_lang
     prev_lang = current_lang
-
     saved_codes = {}
     if prev_lang in MAPS and combo_sex.get() in MAPS[prev_lang]["sex"]:
         saved_codes["sex"] = MAPS[prev_lang]["sex"][combo_sex.get()]
@@ -1492,7 +1552,6 @@ def ubah_bahasa(target_lang):
     root.title(t["app_title"])
     lbl_brand_sub.config(text=t["brand_sub"])
     lbl_lang_title.config(text=t["lang_label"])
-
     if current_lang == "id":
         btn_lang_id.config(bg="#2563EB", fg="#FFFFFF")
         btn_lang_en.config(bg="#1E293B", fg="#94A3B8")
@@ -1510,11 +1569,9 @@ def ubah_bahasa(target_lang):
     lbl_p1_title.config(text=t["p1_title"])
     lbl_p1_sub.config(text=t["p1_sub"])
     btn_reset_form.config(text=t["btn_reset"])
-
     lbl_sec1.config(text=t["sec1"])
     lbl_sec2.config(text=t["sec2"])
     lbl_sec3.config(text=t["sec3"])
-
     lbl_f_name.config(text=t["lbl_name"])
     lbl_f_age.config(text=t["lbl_age"])
     lbl_f_sex.config(text=t["lbl_sex"])
@@ -1547,12 +1604,10 @@ def ubah_bahasa(target_lang):
     btn_cek.config(text=t["btn_check"])
     btn_unduh.config(text=t["btn_pdf"])
     lbl_gauge_title.config(text=t["card_gauge_title"])
-
     vital_widgets["bp"][0].config(text=t["v_bp"])
     vital_widgets["chol"][0].config(text=t["v_chol"])
     vital_widgets["fbs"][0].config(text=t["v_fbs"])
     vital_widgets["hr"][0].config(text=t["v_hr"])
-
     lbl_note_title.config(text=t["note_title"])
     lbl_advice_title.config(text=t["advice_title"])
 
@@ -1563,7 +1618,6 @@ def ubah_bahasa(target_lang):
     lbl_hist_hint.config(text=t["hist_hint"])
     btn_pdf_hist.config(text=t["btn_pdf_hist"])
     btn_clear_hist.config(text=t["btn_clear_hist"])
-
     tree_riwayat.heading("waktu", text=t["col_time"])
     tree_riwayat.heading("nama", text=t["col_name"])
     tree_riwayat.heading("usia_jk", text=t["col_age_sex"])
@@ -1571,7 +1625,6 @@ def ubah_bahasa(target_lang):
     tree_riwayat.heading("kol", text=t["col_chol"])
     tree_riwayat.heading("skor", text=t["col_score"])
     tree_riwayat.heading("status", text=t["col_status"])
-
     lbl_guide_title.config(text=t["guide_title"])
     guide_cards_widgets[0][0].config(text=t["g1_title"])
     guide_cards_widgets[0][1].config(text=t["g1_body"])
@@ -1592,5 +1645,4 @@ btn_reset_form.config(command=bersihkan_formulir)
 ubah_bahasa("id")
 bersihkan_formulir()
 ganti_halaman("skrining")
-
 root.mainloop()
